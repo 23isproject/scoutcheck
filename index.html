@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ScoutCheck – ระบบเช็กชื่อและเครื่องแต่งกาย</title>
+  <meta name="description" content="ระบบเช็กชื่อและตรวจเครื่องแต่งกายลูกเสือ–เนตรนารี นำเข้ารายชื่อจาก Excel และดูประวัติย้อนหลังรายสัปดาห์" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="toast-root"></div>
+
+  <!-- Sidebar (desktop) -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo"><i data-lucide="user-check" style="width:23px;height:23px"></i></div>
+      <div>
+        <div class="brand-name">ScoutCheck</div>
+        <div class="brand-sub">ระบบกิจกรรมลูกเสือ</div>
+      </div>
+    </div>
+    <nav class="nav" id="nav-desktop"></nav>
+    <div class="side-note">
+      <div class="side-note-title"><i data-lucide="sparkles" style="width:15px;height:15px"></i>ข้อมูลปลอดภัย</div>
+      <p>บันทึกทุกสัปดาห์แยกจากกัน และเรียกดูย้อนหลังได้ตลอดเวลา</p>
+    </div>
+  </aside>
+
+  <div class="content-wrap">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="topbar-left">
+          <button class="menu-btn" data-action="open-mobile-nav" aria-label="เปิดเมนู">
+            <i data-lucide="menu" style="width:20px;height:20px"></i>
+          </button>
+          <div>
+            <p class="topbar-date" id="today-label"></p>
+            <h1 class="topbar-title" id="view-title"></h1>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="status-pill"><span class="status-dot"></span>ระบบพร้อมใช้งาน</div>
+          <button class="icon-btn" id="reload-btn" data-action="reload" aria-label="โหลดข้อมูลใหม่">
+            <i data-lucide="refresh-cw" style="width:18px;height:18px"></i>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main" id="main"></main>
+  </div>
+
+  <!-- Mobile navigation -->
+  <div class="mobile-nav hidden" id="mobile-nav">
+    <button class="mobile-backdrop" data-action="close-mobile-nav" aria-label="ปิดเมนู"></button>
+    <aside class="mobile-panel">
+      <div class="brand">
+        <div class="brand-logo"><i data-lucide="user-check" style="width:23px;height:23px"></i></div>
+        <div>
+          <div class="brand-name">ScoutCheck</div>
+          <div class="brand-sub">ระบบกิจกรรมลูกเสือ</div>
+        </div>
+      </div>
+      <button class="mobile-close" data-action="close-mobile-nav" aria-label="ปิดเมนู">
+        <i data-lucide="x" style="width:20px;height:20px"></i>
+      </button>
+      <nav class="nav" id="nav-mobile"></nav>
+    </aside>
+  </div>
+
+  <!-- History detail drawer -->
+  <div id="history-detail-root"></div>
+
+  <input type="file" id="file-input" accept=".xlsx,.xls,.csv" hidden />
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>
