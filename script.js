@@ -1,1057 +1,717 @@
-/* ScoutCheck – ระบบเช็กชื่อและเครื่องแต่งกาย
- * เวอร์ชัน HTML + CSS + JavaScript ล้วน
- * เก็บข้อมูลไว้ใน localStorage ของเบราว์เซอร์ (ไม่ต้องมีเซิร์ฟเวอร์)
- */
-(function () {
-  'use strict';
+'use strict';
 
-  /* ============================================================
-   * Constants
-   * ============================================================ */
-  const STORAGE_KEY = 'scoutcheck-data-v1';
+// ---------- ค่าคงที่และตัวช่วย ----------
+const STORE = 'scoutcheck-v1';
+const UNIFORM = [
+  ['headwear', 'หมวก'], ['neckerchief', 'ผ้าผูกคอ'], ['shirt', 'เสื้อ'],
+  ['belt', 'เข็มขัด'], ['bottoms', 'กางเกง / กระโปรง'], ['shoes', 'รองเท้า'],
+];
+const MODES = [['room', 'ห้อง'], ['patrol', 'หมู่'], ['troop', 'กอง']];
+const fullUniform = () => Object.fromEntries(UNIFORM.map(([k]) => [k, true]));
+const noUniform = () => Object.fromEntries(UNIFORM.map(([k]) => [k, false]));
+const isFull = (u) => UNIFORM.every(([k]) => u[k]);
 
-  const UNIFORM_ITEMS = [
-    { key: 'headwear', label: 'หมวก', shortLabel: 'หมวก' },
-    { key: 'neckerchief', label: 'ผ้าผูกคอ', shortLabel: 'ผ้าผูกคอ' },
-    { key: 'shirt', label: 'เสื้อ', shortLabel: 'เสื้อ' },
-    { key: 'belt', label: 'เข็มขัด', shortLabel: 'เข็มขัด' },
-    { key: 'bottoms', label: 'กางเกง / กระโปรง', shortLabel: 'ท่อนล่าง' },
-    { key: 'shoes', label: 'รองเท้า', shortLabel: 'รองเท้า' },
+const $ = (selector, root = document) => root.querySelector(selector);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const icon = (name) => `<i data-lucide="${name}"></i>`;
+const icons = () => window.lucide && lucide.createIcons();
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const personName = (p) => `${p.prefix || ''}${p.firstName} ${p.lastName || ''}`.trim();
+const compare = (a, b) => a.localeCompare(b, 'th', { numeric: true });
+const todayISO = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(new Date());
+const thaiDate = (v) => v ? new Intl.DateTimeFormat('th-TH', { dateStyle: 'long', timeZone: 'Asia/Bangkok' }).format(new Date(v)) : '-';
+
+// ---------- ข้อมูล (เก็บใน localStorage) ----------
+let storageBroken = false;
+function loadData() {
+  try {
+    const d = JSON.parse(localStorage.getItem(STORE));
+    if (d && Array.isArray(d.rosters) && Array.isArray(d.sessions)) return d;
+    if (d) storageBroken = true;
+  } catch { storageBroken = true; }
+  return { rosters: [], sessions: [] };
+}
+function persist(next) {
+  try {
+    if (storageBroken) throw new Error('unreadable');
+    localStorage.setItem(STORE, JSON.stringify(next));
+    data = next;
+    return true;
+  } catch {
+    toast('error', 'บันทึกไม่สำเร็จ พื้นที่เบราว์เซอร์อาจเต็มหรือถูกปิดไว้ กรุณาสำรองข้อมูล');
+    return false;
+  }
+}
+
+let data = loadData();
+const state = {
+  view: 'attendance', mode: 'room', groupKey: '', date: todayISO(),
+  activity: 'กิจกรรมลูกเสือ–เนตรนารี', records: [], group: null, search: '', openRow: null,
+  draft: null, pending: [], editingId: null, removed: null, historyQuery: '',
+  detailId: null, edit: null, confirmDelete: false,
+};
+
+let toastTimer;
+function toast(type, message) {
+  const el = $('#toast');
+  // ให้ข้อความอยู่เหนือหน้าต่าง dialog ที่เปิดอยู่
+  ($('#history-dialog').open ? $('#history-dialog') : document.body).append(el);
+  el.className = type;
+  el.textContent = message;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.className = ''), 3600);
+}
+
+// ---------- จัดกลุ่มตามห้อง / หมู่ / กอง ----------
+function buildGroups(mode) {
+  let sources = data.rosters;
+  if (mode !== 'room') {
+    const latest = new Map();
+    [...data.rosters].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).forEach((r) => {
+      const key = JSON.stringify([r.classLevel, r.room, r.academicYear]);
+      if (!latest.has(key)) latest.set(key, r);
+    });
+    sources = [...latest.values()];
+  }
+  const groups = new Map();
+  sources.forEach((roster) => {
+    const roomLabel = `${roster.classLevel}/${roster.room}`;
+    const year = roster.academicYear || '';
+    [['leader', roster.leaders], ['member', roster.members]].forEach(([type, people]) => {
+      people.forEach((person) => {
+        const troop = (person.troop || '').trim();
+        const patrol = (person.patrol || '').trim();
+        if (mode !== 'room' && (!troop || (mode === 'patrol' && !patrol))) return;
+        const team = person.memberType || 'scout';
+        const key = mode === 'room' ? roster.id
+          : JSON.stringify([roster.classLevel, year, team, troop, mode === 'patrol' ? patrol : '']);
+        const patrolName = mode === 'patrol' ? (person.patrolName || '').trim() : '';
+        const title = mode === 'room'
+          ? `${roomLabel}${year ? ` · ปี ${year}` : ''}`
+          : `${team === 'guide' ? 'เนตรนารี' : 'ลูกเสือ'} · กอง ${troop}${mode === 'patrol' ? ` · หมู่ ${patrol} ${patrolName}` : ''} · ${roster.classLevel}${year ? ` · ปี ${year}` : ''}`;
+        const g = groups.get(key) || { key, title, rosterId: roster.id, rows: [] };
+        if (patrolName) g.title = title;
+        const duplicate = mode !== 'room' && type === 'leader' &&
+          g.rows.some((r) => r.type === 'leader' && personName(r.person) === personName(person));
+        if (!duplicate) g.rows.push({ person, type, roomLabel });
+        groups.set(key, g);
+      });
+    });
+  });
+  const list = [...groups.values()].filter((g) => g.rows.some((r) => r.type === 'member'));
+  list.forEach((g) => g.rows.sort((a, b) =>
+    a.type !== b.type ? (a.type === 'leader' ? -1 : 1)
+      : compare(a.roomLabel, b.roomLabel) || (a.person.studentNo || 0) - (b.person.studentNo || 0)));
+  return list.sort((a, b) => compare(a.title, b.title));
+}
+
+function selectGroup(key) {
+  const groups = buildGroups(state.mode);
+  state.group = groups.find((g) => g.key === key) || groups[0] || null;
+  state.groupKey = state.group ? state.group.key : '';
+  state.records = (state.group ? state.group.rows : []).map(() => ({ attendance: 'present', uniform: fullUniform(), note: '' }));
+  state.search = '';
+  state.openRow = null;
+}
+
+// ---------- แสดงผล ----------
+function render() {
+  const items = [['attendance', 'clipboard-check', 'เช็กชื่อวันนี้'], ['import', 'file-spreadsheet', 'จัดการรายชื่อ'], ['history', 'history', 'ประวัติย้อนหลัง']];
+  $('#nav').innerHTML = items.map(([view, ic, label]) =>
+    `<button data-action="nav" data-view="${view}" class="${state.view === view ? 'active' : ''}">${icon(ic)}<span>${label}</span>${view === 'history' ? `<span class="badge">${data.sessions.length}</span>` : ''}</button>`).join('');
+  $('#today').textContent = thaiDate(todayISO());
+  $('#page-title').textContent = { attendance: 'เช็กชื่อและเครื่องแต่งกาย', import: 'จัดการรายชื่อ', history: 'ประวัติการเช็กชื่อ' }[state.view];
+  $('#main').innerHTML = { attendance: attendanceView, import: importView, history: historyView }[state.view]();
+  icons();
+}
+
+const emptyState = (ic, title, text, action, label) => `
+  <div class="empty"><div class="card"><div class="big-icon">${icon(ic)}</div><h2>${title}</h2><p>${text}</p>
+  <button class="btn primary" data-action="${action}" data-view="attendance">${label}</button></div></div>`;
+
+function summary() {
+  const present = state.records.filter((r) => r.attendance === 'present');
+  const full = present.filter((r) => isFull(r.uniform)).length;
+  return { total: state.records.length, present: present.length, absent: state.records.length - present.length, full, issues: present.length - full };
+}
+
+function statsHTML() {
+  const s = summary();
+  const card = (label, value, detail, ic, tone) =>
+    `<div class="stat ${tone}"><div><span class="small">${label}</span><strong>${value}</strong><small>${detail}</small></div>${icon(ic)}</div>`;
+  return card('รายชื่อทั้งหมด', s.total, 'รวมผู้กำกับ', 'users', '') +
+    card('มา', s.present, `${s.total ? Math.round((s.present / s.total) * 100) : 0}% ของทั้งหมด`, 'check-circle-2', 'green') +
+    card('ไม่มา', s.absent, 'ทำเครื่องหมายแล้ว', 'x-circle', 'red') +
+    card('แต่งกายครบ', s.full, s.issues ? `ต้องแก้ไข ${s.issues} คน` : 'เรียบร้อยทุกคน', 'shirt', 'gold');
+}
+
+function rowsHTML() {
+  const q = state.search.trim().toLowerCase();
+  let previous = null;
+  return state.group.rows.map((row, i) => {
+    const p = row.person;
+    if (q && ![personName(p), p.studentNo, p.studentId, row.roomLabel].join(' ').toLowerCase().includes(q)) return '';
+    const rec = state.records[i];
+    const leader = row.type === 'leader';
+    const open = state.openRow === i;
+    const done = isFull(rec.uniform);
+    const absent = rec.attendance === 'absent';
+    const divider = previous !== row.type ? `<tr class="divider"><td colspan="5">${leader ? 'ผู้กำกับลูกเสือ' : 'ลูกเสือและเนตรนารี'}</td></tr>` : '';
+    previous = row.type;
+    const meta = [row.roomLabel, p.studentId && `รหัส ${p.studentId}`, p.troop && `กอง ${p.troop}`, p.patrol && `หมู่ ${p.patrol}`].filter(Boolean).join(' · ');
+    return `${divider}
+    <tr>
+      <td>${leader ? '<span class="leader-tag">ผู้กำกับ</span>' : `<b>${esc(p.studentNo)}</b>`}</td>
+      <td><div class="name">${esc(personName(p))}</div>
+        <div class="small muted">${esc(leader ? p.role : p.memberType === 'guide' ? 'เนตรนารี' : 'ลูกเสือ')}</div>
+        <div class="muted">${esc(meta)}</div></td>
+      <td><div class="toggle">
+        <button data-action="attend" data-i="${i}" data-value="present" class="${absent ? '' : 'yes'}" aria-pressed="${!absent}">${icon('check')} มา</button>
+        <button data-action="attend" data-i="${i}" data-value="absent" class="${absent ? 'no' : ''}" aria-pressed="${absent}">${icon('x')} ไม่มา</button>
+      </div></td>
+      <td><button class="uniform-btn ${done ? 'ok' : 'warn'}" data-action="open-row" data-i="${i}" ${absent ? 'disabled' : ''}>
+        <span class="row">${icon('shirt')} ${done ? 'ครบเรียบร้อย' : 'มีรายการต้องแก้ไข'}</span>${icon(open ? 'chevron-up' : 'chevron-down')}</button></td>
+      <td></td>
+    </tr>
+    ${open && !absent ? `<tr><td></td><td colspan="4"><div class="card">
+      <div class="row between"><b class="small">ตรวจเครื่องแต่งกายรายชิ้น</b><button class="btn" data-action="uniform-all" data-i="${i}">เลือกครบทั้งหมด</button></div>
+      <div class="uniform-grid">${UNIFORM.map(([k, label]) =>
+        `<button class="${rec.uniform[k] ? 'ok' : 'bad'}" data-action="uniform" data-i="${i}" data-key="${k}" aria-pressed="${rec.uniform[k]}">${icon(rec.uniform[k] ? 'check' : 'x')}${label}</button>`).join('')}</div>
+      <input class="input" data-input="note" data-i="${i}" maxlength="300" placeholder="หมายเหตุเพิ่มเติม (ถ้ามี)" value="${esc(rec.note)}">
+    </div></td></tr>` : ''}`;
+  }).join('');
+}
+
+function attendanceView() {
+  if (!data.rosters.length) {
+    return emptyState('file-spreadsheet', 'ยังไม่มีชุดรายชื่อ', 'เพิ่มรายชื่อลูกเสือ เนตรนารี และผู้กำกับบนเว็บไซต์ได้เลย หรือนำเข้าจากไฟล์ที่มีอยู่', 'manual', `${icon('plus')} เพิ่มห้องและรายชื่อ`);
+  }
+  const groups = buildGroups(state.mode);
+  const s = summary();
+  const g = state.group;
+  return `<div class="stack">
+    <section class="card row between">
+      <div><h2>รูปแบบการเช็กชื่อ</h2><p class="muted">หมู่และกองรวมรายชื่อข้ามห้องในระดับชั้นและปีเดียวกัน แยกลูกเสือกับเนตรนารี</p></div>
+      <div class="segment">${MODES.map(([v, l]) => `<button class="btn ${state.mode === v ? 'on' : ''}" data-action="mode" data-value="${v}" aria-pressed="${state.mode === v}">${l}</button>`).join('')}</div>
+    </section>
+    <section class="filters">
+      <label class="card field"><span>${state.mode === 'room' ? 'ระดับชั้นและห้อง' : state.mode === 'patrol' ? 'เลือกหมู่' : 'เลือกกอง'}</span>
+        <select class="input" data-change="group" ${groups.length ? '' : 'disabled'}>${groups.length
+          ? groups.map((x) => `<option value="${esc(x.key)}" ${x.key === state.groupKey ? 'selected' : ''}>${esc(x.title)}</option>`).join('')
+          : '<option>ยังไม่มีรายชื่อในรูปแบบนี้</option>'}</select></label>
+      <label class="card field"><span>วันที่ทำกิจกรรม</span><input class="input" type="date" data-input="date" value="${esc(state.date)}"></label>
+      <label class="card field"><span>ชื่อกิจกรรม</span><input class="input" data-input="activity" maxlength="120" value="${esc(state.activity)}"></label>
+    </section>
+    <section class="stats" id="stats">${statsHTML()}</section>
+    <section class="panel">
+      <div class="panel-head">
+        <div><h2>${esc(g ? g.title : 'ยังไม่ได้กำหนดหมู่หรือกอง')}</h2><p class="muted">ผู้กำกับอยู่ด้านบน นักเรียนเรียงตามห้องและเลขที่</p></div>
+        <div class="row">
+          <button class="btn" data-action="edit-current">${state.mode === 'room' ? 'แก้ไขรายชื่อ' : 'จัดการหมู่และกอง'}</button>
+          <input class="input search" data-input="search" placeholder="ค้นหาชื่อหรือเลขที่" aria-label="ค้นหาชื่อหรือเลขที่" value="${esc(state.search)}">
+          <button class="btn" data-action="all-present">ให้มาทั้งหมด</button>
+        </div>
+      </div>
+      ${g ? `<div class="table-wrap"><table class="attendance">
+        <thead><tr><th>เลขที่</th><th>ชื่อ–นามสกุล</th><th>การมา</th><th>เครื่องแต่งกาย</th><th></th></tr></thead>
+        <tbody id="rows">${rowsHTML()}</tbody></table></div>`
+        : '<p class="panel-body muted">ไปที่จัดการรายชื่อเพื่อระบุหมู่หรือกองให้สมาชิก</p>'}
+      <div class="panel-foot">
+        <span class="muted">มา ${s.present} · ไม่มา ${s.absent}</span>
+        <button class="btn primary" data-action="save-session" ${g && s.total <= 530 ? '' : 'disabled'}>${icon('save')} บันทึกประจำสัปดาห์</button>
+      </div>
+    </section>
+  </div>`;
+}
+
+// ---------- หน้าจัดการรายชื่อ ----------
+function gridHTML(kind) {
+  const leader = kind === 'leaders';
+  const people = state.draft[kind];
+  const fields = [
+    ...(leader ? [['prefix', 'คำนำหน้า'], ['firstName', 'ชื่อ'], ['lastName', 'นามสกุล'], ['role', 'ตำแหน่ง']]
+      : [['studentNo', 'เลขที่'], ['studentId', 'เลขประจำตัว'], ['prefix', 'คำนำหน้า'], ['firstName', 'ชื่อ'], ['lastName', 'นามสกุล']]),
+    ['troop', 'กอง'], ['patrol', 'หมู่'], ['patrolName', 'ชื่อหมู่'],
   ];
+  const removed = state.removed && state.removed.kind === kind ? state.removed : null;
+  return `<section class="grid-box">
+    <div class="row between"><h3>${leader ? 'ผู้กำกับ' : 'ลูกเสือและเนตรนารี'} · ${people.length} คน</h3>
+      <button class="btn" data-action="add-person" data-kind="${kind}">${icon('plus')} ${leader ? 'เพิ่มผู้กำกับ' : 'เพิ่มนักเรียน'}</button></div>
+    ${removed ? `<div class="row panel-head">ตัด ${esc(personName(removed.person).trim() || 'แถวที่เลือก')} แล้ว <button class="btn" data-action="undo">คืนแถว</button></div>` : ''}
+    ${people.length ? `<div class="table-wrap"><table class="roster">
+      <thead><tr>${fields.map(([, l]) => `<th>${l}</th>`).join('')}<th>ประเภทกอง</th><th>จัดการ</th></tr></thead>
+      <tbody>${people.map((p, i) => `<tr>
+        ${fields.map(([k, l]) => `<td><input class="input" data-input="person" data-kind="${kind}" data-i="${i}" data-key="${k}" aria-label="${l} แถว ${i + 1}" ${k === 'studentNo' ? 'type="number" min="1" max="999"' : 'maxlength="80"'} value="${esc(p[k])}"></td>`).join('')}
+        <td><select class="input" data-change="member-type" data-kind="${kind}" data-i="${i}" aria-label="ประเภทกอง">
+          <option value="scout">ลูกเสือ</option><option value="guide" ${p.memberType === 'guide' ? 'selected' : ''}>เนตรนารี</option></select></td>
+        <td><button class="btn danger" data-action="remove-person" data-kind="${kind}" data-i="${i}">ตัดชื่อ</button></td>
+      </tr>`).join('')}</tbody></table></div>` : '<p class="panel-body muted">ยังไม่มีรายชื่อในส่วนนี้</p>'}
+  </section>`;
+}
 
-  const TITLES = {
-    attendance: 'เช็กชื่อและเครื่องแต่งกาย',
-    import: 'นำเข้ารายชื่อจาก Excel',
-    history: 'ประวัติการเช็กชื่อ',
-  };
+function importView() {
+  const d = state.draft;
+  const field = (key, label) => `<label class="field"><span>${label}</span><input class="input" data-input="meta" data-key="${key}" value="${esc(d[key])}"></label>`;
+  return `<div class="stack narrow">
+    <section class="panel panel-body row between">
+      <div><h2>แก้ไขรายชื่อบนเว็บไซต์</h2><p class="muted">เพิ่มนักเรียน แก้ชื่อ เลขประจำตัว และกำหนดหมู่หรือกองได้โดยไม่ต้องใช้ Excel</p>
+        ${data.rosters.length ? `<label class="field"><span>เลือกห้องที่จะแก้ไข</span><select class="input" data-change="edit-roster">
+          <option value="" disabled ${state.editingId ? '' : 'selected'}>เลือกชุดรายชื่อ</option>
+          ${data.rosters.map((r) => `<option value="${esc(r.id)}" ${r.id === state.editingId ? 'selected' : ''}>${esc(`${r.classLevel}/${r.room}${r.academicYear ? ` · ปี ${r.academicYear}` : ''}`)}</option>`).join('')}
+        </select></label>` : ''}</div>
+      <button class="btn primary" data-action="manual">${icon('plus')} เพิ่มห้องและรายชื่อ</button>
+    </section>
+    ${!d ? `<section class="panel">
+      <div class="panel-head"><div><h2>นำเข้าจากไฟล์ (ไม่บังคับ)</h2><p class="muted">รองรับชีตลูกเสือและเนตรนารีในไฟล์เดียว แยกรายชื่อตามห้องให้อัตโนมัติ</p></div>
+        <button class="btn" data-action="template">${icon('download')} ดาวน์โหลดไฟล์ตัวอย่าง</button></div>
+      <div class="panel-body">
+        <input type="file" id="file" data-change="file" accept=".xlsx,.xls,.csv" hidden>
+        <button class="drop" data-action="pick">${icon('upload')}<b>ลากไฟล์มาวาง หรือคลิกเพื่อเลือกไฟล์</b><span class="small muted">รองรับ .xlsx, .xls และ .csv ขนาดไม่เกิน 10 MB</span></button>
+        <div class="steps">
+          <div><b>1. รูปแบบชีตอ้างอิง</b>ที่ · เลขประจำตัว · คำนำหน้า · ชื่อ · นามสกุล · ห้อง</div>
+          <div><b>2. อ่านกองและหมู่จากหัวข้อ</b>เช่น กอง 1 หมู่ 2 รามคำแหง</div>
+          <div><b>3. ตรวจเลขที่ก่อนบันทึก</b>หากไม่มี “เลขที่” ระบบจะเรียงตามลำดับที่พบในห้อง</div>
+        </div>
+      </div></section>` : `<section class="panel">
+      <div class="panel-head"><div><h2>${state.editingId ? 'แก้ไขชุดรายชื่อปัจจุบัน' : esc(d.sourceFileName || 'สร้างชุดรายชื่อใหม่')}</h2>
+        <p class="muted">พบ ${d.members.length} รายชื่อ · ผู้กำกับ ${d.leaders.length} คน${state.pending.length ? ` · เหลืออีก ${state.pending.length} ห้องหลังชุดนี้` : ''}</p></div>
+        <button class="btn" data-action="cancel-draft" aria-label="ยกเลิก">${icon('x')}</button></div>
+      <div class="panel-body stack">
+        <div class="fields">${field('title', 'ชื่อชุดรายชื่อ')}${field('classLevel', 'ระดับชั้น')}${field('room', 'ห้อง')}${field('academicYear', 'ปีการศึกษา')}</div>
+        ${gridHTML('leaders')}${gridHTML('members')}
+        <div class="row between">
+          <span class="muted">${state.editingId ? 'การเปลี่ยนรายชื่อมีผลกับการเช็กครั้งถัดไปเท่านั้น' : 'ตรวจข้อมูลห้องนี้ก่อนบันทึก'}</span>
+          <div class="row">
+            ${state.editingId ? '<button class="btn danger" data-action="delete-roster">ลบชุดรายชื่อ</button>' : ''}
+            <button class="btn primary" data-action="save-roster">${state.pending.length ? 'บันทึกห้องนี้และไปห้องถัดไป' : 'บันทึกชุดรายชื่อ'}</button>
+          </div>
+        </div>
+      </div></section>`}
+  </div>`;
+}
 
-  const completeUniform = () => ({
-    headwear: true, neckerchief: true, shirt: true, belt: true, bottoms: true, shoes: true,
-  });
-  const emptyUniform = () => ({
-    headwear: false, neckerchief: false, shirt: false, belt: false, bottoms: false, shoes: false,
-  });
+const newDraft = () => ({ title: '', classLevel: '', room: '', academicYear: '', sourceFileName: '', leaders: [],
+  members: [{ prefix: '', firstName: '', lastName: '', studentNo: 1, studentId: '', memberType: 'scout' }] });
 
-  /* ============================================================
-   * State
-   * ============================================================ */
-  const state = {
-    view: 'attendance',
-    data: { rosters: [], sessions: [] },
-    selectedRosterId: '',
-    sessionDate: '',
-    activityName: 'กิจกรรมลูกเสือ–เนตรนารี',
-    records: [],
-    recMap: new Map(),
-    search: '',
-    uniformEditor: null,
-    historyDetail: null,
-    historyQuery: '',
-    importData: null,
-  };
+function openRoster(id) {
+  const roster = data.rosters.find((r) => r.id === id);
+  if (!roster) return;
+  Object.assign(state, { view: 'import', editingId: id, draft: structuredClone(roster), pending: [], removed: null });
+  render();
+}
 
-  let toastTimer = null;
+function saveRoster() {
+  const d = structuredClone(state.draft);
+  ['title', 'classLevel', 'room', 'academicYear'].forEach((k) => (d[k] = String(d[k] || '').trim()));
+  const people = [...d.leaders, ...d.members];
+  people.forEach((p) => ['prefix', 'firstName', 'lastName', 'troop', 'patrol', 'patrolName'].forEach((k) => (p[k] = String(p[k] || '').trim())));
+  let error = '';
+  if (!d.classLevel || !d.room) error = 'กรุณาระบุระดับชั้นและห้อง';
+  else if (!d.members.length || people.some((p) => !p.firstName)) error = 'กรุณากรอกชื่อทุกแถว';
+  else if (d.members.some((p) => !Number.isInteger(p.studentNo) || p.studentNo < 1 || p.studentNo > 999)) error = 'เลขที่นักเรียนต้องเป็น 1 ถึง 999';
+  else if (new Set(d.members.map((p) => p.studentNo)).size !== d.members.length) error = 'เลขที่นักเรียนซ้ำกันในห้องนี้';
+  else if (people.some((p) => p.patrol && !p.troop)) error = 'กรุณาระบุกองเมื่อกรอกหมู่';
+  else if (d.leaders.length > 30 || d.members.length > 500) error = 'ห้องละไม่เกินผู้กำกับ 30 คน และนักเรียน 500 คน';
+  if (error) return toast('error', error);
 
-  /* ============================================================
-   * Helpers
-   * ============================================================ */
-  const $ = (selector, root) => (root || document).querySelector(selector);
+  d.title = d.title || `${d.classLevel}/${d.room}`;
+  d.id = state.editingId || uid();
+  d.updatedAt = new Date().toISOString();
+  const rosters = state.editingId ? data.rosters.map((r) => (r.id === d.id ? d : r)) : [d, ...data.rosters];
+  if (!persist({ ...data, rosters })) return;
+  toast('success', `บันทึก ${d.classLevel}/${d.room} สำเร็จ · ${d.members.length} รายชื่อ`);
+  state.draft = state.pending.shift() || null;
+  state.editingId = null;
+  state.removed = null;
+  state.mode = 'room';
+  selectGroup(d.id);
+  if (!state.draft) state.view = 'attendance';
+  render();
+}
 
-  const esc = (value) =>
-    String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-    }[c]));
-
-  const icon = (name, size, cls) =>
-    `<i data-lucide="${name}" class="ic ${cls || ''}" style="width:${size || 18}px;height:${size || 18}px"></i>`;
-
-  const refreshIcons = () => {
-    if (window.lucide && typeof window.lucide.createIcons === 'function') {
-      window.lucide.createIcons();
-    }
-  };
-
-  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-
-  const clean = (value, max) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
-
-  const personName = (person) =>
-    `${person.prefix || ''}${person.firstName || ''} ${person.lastName || ''}`.trim();
-
-  const todayISO = () => {
-    const d = new Date();
-    return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-  };
-
-  const formatThaiDate = (value, includeYear) => {
-    if (!value) return '-';
-    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
-    const date = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(value);
-    if (Number.isNaN(date.getTime())) return '-';
-    return new Intl.DateTimeFormat('th-TH', {
-      day: 'numeric',
-      month: 'long',
-      year: includeYear === false ? undefined : 'numeric',
-    }).format(date);
-  };
-
-  const allUniformComplete = (uniform) => Object.values(uniform).every(Boolean);
-
-  /* ============================================================
-   * Storage
-   * ============================================================ */
-  function loadData() {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return { rosters: [], sessions: [] };
-      const parsed = JSON.parse(raw);
-      return {
-        rosters: Array.isArray(parsed.rosters) ? parsed.rosters : [],
-        sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-      };
-    } catch (e) {
-      return { rosters: [], sessions: [] };
-    }
+// ---------- นำเข้า Excel / CSV ----------
+const normalize = (v) => String(v).toLowerCase().replace(/[\s_.\-()/\\\uFEFF]+/g, '');
+function cell(row, names) {
+  for (const name of names) {
+    const found = Object.entries(row).find(([k]) => normalize(k) === normalize(name));
+    if (found && String(found[1] ?? '').trim()) return String(found[1]).trim();
   }
+  return '';
+}
 
-  function persist() {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.data));
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /* ============================================================
-   * Excel / CSV parsing
-   * ============================================================ */
-  const normalizeKey = (value) =>
-    String(value).toLowerCase().replace(/[\s_.\-()/\\]+/g, '').replace(/^\uFEFF/, '');
-
-  const getCell = (row, aliases) => {
-    const entries = Object.entries(row);
-    for (const alias of aliases) {
-      const match = entries.find(([key]) => normalizeKey(key) === normalizeKey(alias));
-      if (match && String(match[1] == null ? '' : match[1]).trim()) return String(match[1]).trim();
-    }
-    return '';
+function parsePerson(row, fallbackNo, isLeader) {
+  const full = cell(row, ['ชื่อ-นามสกุล', 'ชื่อ นามสกุล', 'fullname', 'name', 'รายชื่อ']);
+  const found = ['เด็กชาย', 'เด็กหญิง', 'นางสาว', 'นาย', 'นาง', 'ด.ช.', 'ด.ญ.', 'ดช.', 'ดญ.'].find((x) => full.startsWith(x)) || '';
+  const [first = '', ...last] = full.slice(found.length).trim().split(/\s+/);
+  const firstName = cell(row, ['ชื่อ', 'firstname', 'ชื่อจริง']) || first;
+  if (!firstName) return null;
+  const prefix = cell(row, ['คำนำหน้า', 'คำนำหน้าชื่อ', 'prefix', 'title']) || found;
+  const type = cell(row, ['ประเภท', 'เพศ', 'membertype']).toLowerCase();
+  const guide = type.includes('เนตร') || type.includes('หญิง') || type === 'guide' || /หญิง|^ด\.?ญ\.?$|^นางสาว|^นาง$/.test(prefix);
+  const person = {
+    prefix, firstName, lastName: cell(row, ['นามสกุล', 'lastname', 'สกุล']) || last.join(' '),
+    troop: cell(row, ['กอง', 'troop']), patrol: cell(row, ['หมู่', 'patrol']), patrolName: cell(row, ['ชื่อหมู่', 'patrolname']),
+    memberType: guide ? 'guide' : 'scout',
   };
-
-  const splitFullName = (value) => {
-    const prefixes = ['เด็กชาย', 'เด็กหญิง', 'นาย', 'นางสาว', 'นาง', 'ด.ช.', 'ด.ญ.', 'ดช.', 'ดญ.'];
-    const prefix = prefixes.find((item) => value.startsWith(item)) || '';
-    const withoutPrefix = prefix ? value.slice(prefix.length).trim() : value.trim();
-    const parts = withoutPrefix.split(/\s+/);
-    return { prefix, firstName: parts[0] || '', lastName: parts.slice(1).join(' ') };
-  };
-
-  function parsePerson(row, fallbackNumber, isLeader) {
-    const fullName = getCell(row, ['ชื่อ-นามสกุล', 'ชื่อ นามสกุล', 'fullname', 'name', 'รายชื่อ']);
-    const parsed = splitFullName(fullName);
-    const firstName = getCell(row, ['ชื่อ', 'firstname', 'ชื่อจริง']) || parsed.firstName;
-    if (!firstName) return null;
-    const typeValue = getCell(row, ['ประเภท', 'เพศ', 'membertype']).toLowerCase();
-
-    const base = {
-      prefix: getCell(row, ['คำนำหน้า', 'คำนำหน้าชื่อ', 'prefix', 'title']) || parsed.prefix,
-      firstName,
-      lastName: getCell(row, ['นามสกุล', 'lastname', 'สกุล']) || parsed.lastName,
-    };
-
-    if (isLeader) {
-      base.role = getCell(row, ['ตำแหน่ง', 'บทบาท', 'role']) || 'ผู้กำกับลูกเสือ';
-    } else {
-      base.studentNo =
-        Number(getCell(row, ['เลขที่', 'ลำดับ', 'no', 'number', 'studentno'])) || fallbackNumber;
-      base.memberType =
-        typeValue.includes('เนตร') ||
-        typeValue.includes('หญิง') ||
-        String(getCell(row, ['คำนำหน้า', 'prefix'])).includes('หญิง')
-          ? 'guide'
-          : 'scout';
-    }
-    return base;
+  if (isLeader) person.role = cell(row, ['ตำแหน่ง', 'บทบาท', 'role']) || 'ผู้กำกับลูกเสือ';
+  else {
+    person.studentNo = Number(cell(row, ['เลขที่', 'ลำดับ', 'no', 'number', 'studentno'])) || fallbackNo;
+    person.studentId = cell(row, ['เลขประจำตัว', 'เลขประจำตัวนักเรียน', 'รหัสนักเรียน', 'studentid']);
   }
+  return person;
+}
 
-  function parseWorkbook(file, buffer) {
-    const workbook = XLSX.read(buffer, { type: 'array' });
-    const leaders = [];
-    const members = [];
-    let classLevel = '';
-    let room = '';
-    let academicYear = '';
-
-    workbook.SheetNames.forEach((sheetName) => {
-      const sheet = workbook.Sheets[sheetName];
-      const rows = XLSX.utils.sheet_to_json(sheet, { defval: '' });
-      const leaderSheet = /ผู้กำกับ|ครู|leader|staff/i.test(sheetName);
-
-      rows.forEach((row) => {
-        classLevel = classLevel || getCell(row, ['ระดับชั้น', 'ชั้น', 'class', 'grade']);
-        room = room || getCell(row, ['ห้อง', 'room']);
-        academicYear = academicYear || getCell(row, ['ปีการศึกษา', 'ปี', 'academicyear']);
-        const typeValue = getCell(row, ['ประเภท', 'สถานะ', 'บทบาท', 'type', 'role']);
-        const isLeader = leaderSheet || /ผู้กำกับ|ครู|leader|staff/i.test(typeValue);
-        const person = parsePerson(row, members.length + 1, isLeader);
-        if (!person) return;
-        if (isLeader) leaders.push(person);
-        else members.push(person);
-      });
+function parseWorkbook(fileName, buffer) {
+  // ไฟล์ CSV ต้องถอดรหัสเป็น UTF-8 เอง ไม่เช่นนั้นภาษาไทยจะเพี้ยน
+  const book = /\.csv$/i.test(fileName)
+    ? XLSX.read(new TextDecoder('utf-8').decode(buffer), { type: 'string', raw: true })
+    : XLSX.read(buffer, { type: 'array' });
+  const groups = new Map();
+  const sharedLeaders = [];
+  const nameKeys = ['ชื่อ', 'firstname', 'ชื่อจริง', 'ชื่อ-นามสกุล', 'fullname', 'name', 'รายชื่อ'].map(normalize);
+  book.SheetNames.forEach((sheetName) => {
+    const rows = XLSX.utils.sheet_to_json(book.Sheets[sheetName], { header: 1, defval: '', raw: false });
+    const leaderSheet = /ผู้กำกับ|ครู|leader|staff/i.test(sheetName);
+    const sheetTeam = /เนตรนารี|guide/i.test(sheetName) ? 'guide' : /ลูกเสือ|scout/i.test(sheetName) ? 'scout' : null;
+    let header = [];
+    let heading = null;
+    rows.forEach((cells) => {
+      const section = String(cells[0] ?? '').trim().match(/^กอง\s*(\d+)\s+หมู่\s*(\d+)(?:\s+(.*))?$/);
+      if (section) { heading = { troop: section[1], patrol: section[2], patrolName: (section[3] || '').trim() }; header = []; return; }
+      if (cells.some((c) => nameKeys.includes(normalize(c)))) { header = cells.map(String); return; }
+      if (!header.length) return;
+      const row = Object.fromEntries(header.map((h, i) => [h, cells[i] ?? '']));
+      const combined = cell(row, ['ห้อง', 'room']).match(/^(.+?)\s*\/\s*(.+)$/);
+      const classLevel = combined ? combined[1] : cell(row, ['ระดับชั้น', 'ชั้น', 'class', 'grade']);
+      const room = combined ? combined[2] : cell(row, ['ห้อง', 'room']);
+      const year = cell(row, ['ปีการศึกษา', 'ปี', 'academicyear']);
+      const type = cell(row, ['ประเภท', 'สถานะ', 'บทบาท', 'type', 'role']);
+      const isLeader = leaderSheet || /ผู้กำกับ|ครู|leader|staff/i.test(type);
+      const key = JSON.stringify([classLevel, room]);
+      const group = groups.get(key) || { title: classLevel && room ? `${classLevel}/${room}` : '', classLevel, room, academicYear: year, sourceFileName: fileName, leaders: [], members: [] };
+      const person = parsePerson(row, group.members.length + 1, isLeader);
+      if (!person) return;
+      if (heading) ['troop', 'patrol', 'patrolName'].forEach((k) => (person[k] = person[k] || heading[k]));
+      if (sheetTeam) person.memberType = sheetTeam;
+      if (isLeader && /เนตรนารี|guide/i.test(type)) person.memberType = 'guide';
+      if (isLeader && !classLevel && !room) return sharedLeaders.push(person);
+      group.academicYear = group.academicYear || year;
+      (isLeader ? group.leaders : group.members).push(person);
+      groups.set(key, group);
     });
+  });
+  return [...groups.values()].filter((g) => g.members.length).map((g) => ({
+    ...g,
+    leaders: [...g.leaders, ...sharedLeaders].filter((p, i, list) => list.findIndex((x) => personName(x) === personName(p)) === i),
+    members: g.members.sort((a, b) => a.studentNo - b.studentNo),
+  })).sort((a, b) => compare(`${a.classLevel}/${a.room}`, `${b.classLevel}/${b.room}`));
+}
 
-    const uniqueLeaders = leaders.filter(
-      (person, index, list) => list.findIndex((item) => personName(item) === personName(person)) === index
-    );
-    members.sort((a, b) => (a.studentNo || 0) - (b.studentNo || 0));
-
-    return {
-      classLevel,
-      room,
-      academicYear,
-      sourceFileName: file.name,
-      leaders: uniqueLeaders,
-      members,
-    };
+async function handleFile(file) {
+  if (!file) return;
+  if (!/\.(xlsx|xls|csv)$/i.test(file.name)) return toast('error', 'รองรับไฟล์ .xlsx, .xls และ .csv เท่านั้น');
+  if (file.size > 10 * 1024 * 1024) return toast('error', 'รองรับไฟล์ขนาดไม่เกิน 10 MB');
+  try {
+    const [first, ...rest] = parseWorkbook(file.name, await file.arrayBuffer());
+    if (!first) throw new Error('empty');
+    Object.assign(state, { draft: first, pending: rest, editingId: null, removed: null });
+    render();
+  } catch {
+    toast('error', 'ไม่พบรายชื่อหรืออ่านไฟล์ไม่ได้ กรุณาตรวจสอบหัวคอลัมน์ชื่อและห้อง');
   }
+}
 
-  /* ============================================================
-   * Roster / records
-   * ============================================================ */
-  const selectedRoster = () => state.data.rosters.find((r) => r.id === state.selectedRosterId);
+function downloadTemplate() {
+  const book = XLSX.utils.book_new();
+  const cols = ['ที่', 'เลขประจำตัว', 'คำนำหน้า', 'ชื่อ', 'นามสกุล', 'ห้อง', 'เลขที่'];
+  const add = (name, rows) => XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), name);
+  add('กองลูกเสือ', [['กอง 1 หมู่ 1 ศรีอินทราทิตย์'], cols, [1, '00101', 'เด็กชาย', 'ตัวอย่าง', 'ลูกเสือ', 'ม.2/1', 1]]);
+  add('กองเนตรนารี', [['กอง 1 หมู่ 1 นกกระทุง'], cols, [1, '00102', 'เด็กหญิง', 'ตัวอย่าง', 'เนตรนารี', 'ม.2/1', 2]]);
+  add('ผู้กำกับ', [['คำนำหน้า', 'ชื่อ', 'นามสกุล', 'ห้อง', 'ตำแหน่ง', 'กอง'], ['นาย', 'ตัวอย่าง', 'ผู้กำกับ', 'ม.2/1', 'ผู้กำกับลูกเสือ', '1']]);
+  XLSX.writeFile(book, 'scoutcheck-template.xlsx');
+}
 
-  function buildRecords(roster) {
-    const list = [];
-    roster.leaders.forEach((_, sourceIndex) =>
-      list.push({ personType: 'leader', sourceIndex, attendance: 'present', uniform: completeUniform(), note: '' })
-    );
-    roster.members.forEach((_, sourceIndex) =>
-      list.push({ personType: 'member', sourceIndex, attendance: 'present', uniform: completeUniform(), note: '' })
-    );
-    return list;
-  }
+// ---------- บันทึกและประวัติ ----------
+function saveSession() {
+  const activity = state.activity.trim();
+  if (!activity || !state.date) return toast('error', 'กรุณาระบุวันที่และชื่อกิจกรรม');
+  const g = state.group;
+  const roster = data.rosters.find((r) => r.id === g.rosterId);
+  if (data.sessions.some((s) => s.date === state.date && s.scope === g.title && s.activity === activity) &&
+      !confirm('มีบันทึกของกลุ่มและกิจกรรมนี้ในวันเดียวกันแล้ว ต้องการบันทึกเพิ่มอีกรายการหรือไม่?')) return;
+  const records = g.rows.map((row, i) => ({
+    ...structuredClone(state.records[i]), type: row.type, number: row.person.studentNo || null,
+    studentId: row.person.studentId || '', room: row.roomLabel, name: personName(row.person),
+  }));
+  const session = { id: uid(), date: state.date, activity, scope: state.mode === 'room' ? `${roster.classLevel} ห้อง ${roster.room}` : g.title, records };
+  if (!persist({ ...data, sessions: [session, ...data.sessions] })) return;
+  toast('success', 'บันทึกข้อมูลประจำสัปดาห์เรียบร้อยแล้ว');
+  render();
+}
 
-  function setRecords(list) {
-    state.records = list;
-    state.recMap = new Map(list.map((r) => [`${r.personType}-${r.sourceIndex}`, r]));
-  }
+function counts(records) {
+  const present = records.filter((r) => r.attendance === 'present');
+  const full = present.filter((r) => isFull(r.uniform)).length;
+  return [['มา', present.length], ['ไม่มา', records.length - present.length], ['แต่งกายครบ', full], ['ต้องแก้ไข', present.length - full]];
+}
+const miniHTML = (records) => `<div class="mini">${counts(records).map(([l, v]) => `<div><b>${v}</b>${l}</div>`).join('')}</div>`;
 
-  function resetForRoster() {
-    const roster = selectedRoster();
-    setRecords(roster ? buildRecords(roster) : []);
-    state.search = '';
-    state.uniformEditor = null;
-  }
+function historyListHTML() {
+  const q = state.historyQuery.toLowerCase();
+  const list = data.sessions.filter((s) => `${s.scope} ${s.activity}`.toLowerCase().includes(q))
+    .sort((a, b) => b.date.localeCompare(a.date));
+  return list.length ? list.map((s) => `<button class="card history-card" data-action="detail" data-id="${esc(s.id)}">
+    <span class="small muted">${thaiDate(s.date)}</span><h3>${esc(s.scope)}</h3><span class="small muted">${esc(s.activity)}</span>${miniHTML(s.records)}</button>`).join('')
+    : '<p class="muted">ไม่พบประวัติที่ตรงกับคำค้นหา</p>';
+}
 
-  function selectRoster(id) {
-    const exists = state.data.rosters.some((r) => r.id === id);
-    state.selectedRosterId = exists ? id : (state.data.rosters[0] ? state.data.rosters[0].id : '');
-    resetForRoster();
-  }
+function historyView() {
+  if (!data.sessions.length) return emptyState('archive', 'ยังไม่มีประวัติการเช็กชื่อ', 'เมื่อบันทึกการเช็กชื่อประจำสัปดาห์ ข้อมูลสรุปและผลรายบุคคลจะปรากฏที่นี่', 'nav', `${icon('clipboard-check')} เริ่มเช็กชื่อ`);
+  return `<div class="stack">
+    <div class="row between"><div><p class="muted">บันทึกทั้งหมด ${data.sessions.length} ครั้ง</p><h2>ข้อมูลย้อนหลังรายสัปดาห์</h2></div>
+      <input class="input search" data-input="history" placeholder="ค้นหาห้อง หมู่ กอง หรือกิจกรรม" aria-label="ค้นหาประวัติ" value="${esc(state.historyQuery)}"></div>
+    <div class="history-grid" id="history-list">${historyListHTML()}</div></div>`;
+}
 
-  function summarize() {
-    const present = state.records.filter((r) => r.attendance === 'present');
-    const fullUniform = present.filter((r) => allUniformComplete(r.uniform)).length;
-    return {
-      total: state.records.length,
-      present: present.length,
-      absent: state.records.length - present.length,
-      fullUniform,
-      uniformIssues: present.length - fullUniform,
-    };
-  }
+const currentSession = () => data.sessions.find((s) => s.id === state.detailId);
 
-  function attendanceRows() {
-    const roster = selectedRoster();
-    if (!roster) return [];
-    const leaderRows = roster.leaders.map((person, i) => ({
-      key: `leader-${i}`, number: null, person, record: state.recMap.get(`leader-${i}`), leader: true,
-    }));
-    const memberRows = roster.members.map((person, i) => ({
-      key: `member-${i}`,
-      number: person.studentNo != null ? person.studentNo : i + 1,
-      person,
-      record: state.recMap.get(`member-${i}`),
-      leader: false,
-    }));
-    const q = state.search.trim().toLowerCase();
-    return leaderRows.concat(memberRows).filter(
-      (row) =>
-        !q ||
-        personName(row.person).toLowerCase().includes(q) ||
-        String(row.number == null ? '' : row.number).includes(q)
-    );
-  }
-
-  /* ============================================================
-   * Toast
-   * ============================================================ */
-  function showToast(type, message) {
-    const root = $('#toast-root');
-    clearTimeout(toastTimer);
-    root.innerHTML = `<div class="toast ${type}" role="status">
-      ${icon(type === 'success' ? 'circle-check' : 'circle-x', 20)}
-      <span>${esc(message)}</span>
-      <button class="toast-x" data-action="toast-close" aria-label="ปิด">${icon('x', 17)}</button>
-    </div>`;
-    refreshIcons();
-    toastTimer = setTimeout(() => { root.innerHTML = ''; }, 3600);
-  }
-
-  /* ============================================================
-   * Rendering – shell
-   * ============================================================ */
-  function navHtml() {
-    const items = [
-      ['attendance', 'clipboard-check', 'เช็กชื่อวันนี้'],
-      ['import', 'file-spreadsheet', 'นำเข้ารายชื่อ'],
-      ['history', 'history', 'ประวัติย้อนหลัง'],
-    ];
-    return items
-      .map(([view, ic, label]) => `
-        <button class="nav-btn ${state.view === view ? 'active' : ''}" data-action="nav" data-view="${view}">
-          ${icon(ic, 19)}<span>${label}</span>
-          ${view === 'history' ? `<span class="nav-badge">${state.data.sessions.length}</span>` : ''}
-        </button>`)
-      .join('');
-  }
-
-  function renderShell() {
-    $('#nav-desktop').innerHTML = navHtml();
-    $('#nav-mobile').innerHTML = navHtml();
-    $('#today-label').textContent = formatThaiDate(todayISO());
-    $('#view-title').textContent = TITLES[state.view];
-  }
-
-  function renderAll() {
-    renderShell();
-    renderMain();
-    renderHistoryDetail();
-    refreshIcons();
-  }
-
-  function renderMain() {
-    const main = $('#main');
-    if (state.view === 'attendance') {
-      main.innerHTML = attendanceViewHtml();
-      if (state.data.rosters.length) renderAttendanceDynamic();
-    } else if (state.view === 'import') {
-      main.innerHTML = importViewHtml();
-      renderImportPreview();
-    } else {
-      main.innerHTML = historyViewHtml();
+function renderDetail() {
+  const dialog = $('#history-dialog');
+  const s = state.edit || currentSession();
+  const scroll = $('.dlg-body', dialog)?.scrollTop || 0;
+  const actions = state.edit
+    ? '<button class="btn primary" data-action="save-edit">บันทึกการแก้ไข</button><button class="btn" data-action="cancel-edit">ยกเลิกการแก้ไข</button>'
+    : state.confirmDelete
+      ? '<b>ลบบันทึกนี้ถาวรหรือไม่?</b><button class="btn danger" data-action="confirm-delete">ยืนยันลบประวัติ</button><button class="btn" data-action="keep">เก็บบันทึกไว้</button>'
+      : '<button class="btn" data-action="start-edit">แก้ไขย้อนหลัง</button><button class="btn" data-action="excel">Excel</button><button class="btn" data-action="word">Word</button><button class="btn" data-action="print">พิมพ์</button><button class="btn danger" data-action="ask-delete">ลบประวัติ</button>';
+  const body = s.records.map((r, i) => {
+    const heading = `<b>${esc(r.type === 'leader' ? 'ผู้กำกับ' : r.number)} · ${esc(r.name)} <span class="small muted">${esc(r.room)}</span></b>`;
+    if (!state.edit) {
+      const present = r.attendance === 'present';
+      return `<div class="card"><div class="row between">${heading}<div class="row">
+        <span class="pill ${present ? 'ok' : 'bad'}">${present ? 'มา' : 'ไม่มา'}</span>
+        ${present ? `<span class="pill ${isFull(r.uniform) ? 'ok' : 'warn'}">${isFull(r.uniform) ? 'แต่งกายครบ' : 'ขาด: ' + UNIFORM.filter(([k]) => !r.uniform[k]).map(([, l]) => l).join(', ')}</span>` : ''}
+        </div></div>${r.note ? `<p class="muted">หมายเหตุ: ${esc(r.note)}</p>` : ''}</div>`;
     }
-    refreshIcons();
-  }
+    return `<div class="card stack"><div class="row between">${heading}<div class="toggle">
+      <button data-action="edit-attend" data-i="${i}" data-value="present" class="${r.attendance === 'present' ? 'yes' : ''}">มา</button>
+      <button data-action="edit-attend" data-i="${i}" data-value="absent" class="${r.attendance === 'absent' ? 'no' : ''}">ไม่มา</button></div></div>
+      ${r.attendance === 'present' ? `<div class="cols-3">${UNIFORM.map(([k, l]) => `<label class="check"><input type="checkbox" data-change="edit-uniform" data-i="${i}" data-key="${k}" ${r.uniform[k] ? 'checked' : ''}> ${l}</label>`).join('')}</div>` : ''}
+      <input class="input" data-input="edit-note" data-i="${i}" maxlength="300" placeholder="หมายเหตุ" value="${esc(r.note)}"></div>`;
+  }).join('');
+  dialog.innerHTML = `<div class="dlg-head">
+    <div class="row between"><div>
+      <p class="small muted">${thaiDate(s.date)}</p><h2>${esc(s.scope)}</h2><p class="muted">${esc(s.activity)}</p></div>
+      <button class="btn" data-action="close-detail" aria-label="ปิดรายละเอียด">${icon('x')}</button></div>
+    ${state.edit ? `<div class="row"><input class="input" type="date" data-input="edit-date" value="${esc(s.date)}" aria-label="วันที่ทำกิจกรรม"><input class="input" data-input="edit-activity" maxlength="120" value="${esc(s.activity)}" aria-label="ชื่อกิจกรรม"></div>` : miniHTML(s.records)}
+    <div class="row">${actions}</div></div>
+    <div class="dlg-body">${body}</div>`;
+  $('.dlg-body', dialog).scrollTop = scroll;
+  icons();
+}
 
-  /* ============================================================
-   * Attendance view
-   * ============================================================ */
-  function attendanceViewHtml() {
-    if (state.data.rosters.length === 0) {
-      return `<div class="empty-wrap"><div class="empty-card">
-        <div class="empty-icon">${icon('file-spreadsheet', 36)}</div>
-        <p class="empty-kicker">เริ่มต้นใช้งาน</p>
-        <h2 class="empty-title">ยังไม่มีชุดรายชื่อ</h2>
-        <p class="empty-text">นำเข้ารายชื่อลูกเสือ เนตรนารี และผู้กำกับจากไฟล์ Microsoft Excel เพื่อเริ่มเช็กชื่อและบันทึกข้อมูลประจำสัปดาห์</p>
-        <button class="btn-primary lg" data-action="go-import">${icon('upload', 18)}นำเข้ารายชื่อแรก</button>
-      </div></div>`;
-    }
+// ---------- รายงาน Excel / Word / พิมพ์ ----------
+function report(s) {
+  const c = counts(s.records);
+  return {
+    heading: `รายงานการเช็กชื่อ · ${s.scope}`,
+    subtitle: `${thaiDate(s.date)} — ${s.activity}`,
+    summary: `ทั้งหมด ${s.records.length} คน · ${c.map(([l, v]) => `${l} ${v}`).join(' · ')}`,
+    columns: ['เลขที่ / ประเภท', 'เลขประจำตัว', 'ชื่อ–นามสกุล', 'การมา', 'เครื่องแต่งกาย', 'หมายเหตุ'],
+    rows: s.records.map((r) => [
+      r.type === 'leader' ? 'ผู้กำกับ' : r.number, r.studentId, r.name, r.attendance === 'present' ? 'มา' : 'ไม่มา',
+      r.attendance === 'absent' ? '—' : UNIFORM.filter(([k]) => !r.uniform[k]).map(([, l]) => l).join(', ') || 'ครบ', r.note,
+    ]),
+    fileName: `ScoutCheck-${s.date}-${s.scope}`.replace(/[<>:"/\\|?*]/g, '-'),
+  };
+}
 
-    const roster = selectedRoster();
-    const options = state.data.rosters
-      .map(
-        (r) => `<option value="${esc(r.id)}" ${r.id === state.selectedRosterId ? 'selected' : ''}>${esc(r.classLevel)} ห้อง ${esc(r.room)}${r.academicYear ? ' · ปี ' + esc(r.academicYear) : ''}</option>`
-      )
-      .join('');
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
 
-    return `<div class="stack">
-      <section class="filters">
-        <div class="card-field">
-          <label class="field-label" for="roster-select">ระดับชั้นและห้อง</label>
-          <div class="select-wrap">
-            <select id="roster-select" class="input" data-input="roster">${options}</select>
-            ${icon('chevron-down', 17)}
-          </div>
-        </div>
-        <label class="card-field">
-          <span class="field-label">วันที่ทำกิจกรรม</span>
-          <input type="date" class="input" id="session-date" data-input="date" value="${esc(state.sessionDate)}" />
-        </label>
-        <label class="card-field">
-          <span class="field-label">ชื่อกิจกรรม</span>
-          <input class="input" id="activity-name" data-input="activity" maxlength="120" value="${esc(state.activityName)}" />
-        </label>
-      </section>
+function exportExcel(s) {
+  const r = report(s);
+  const book = XLSX.utils.book_new();
+  const sheet = XLSX.utils.aoa_to_sheet([[r.heading], [r.subtitle], [r.summary], [], r.columns, ...r.rows]);
+  sheet['!merges'] = [0, 1, 2].map((row) => ({ s: { r: row, c: 0 }, e: { r: row, c: 5 } }));
+  sheet['!cols'] = [18, 18, 34, 12, 38, 42].map((wch) => ({ wch }));
+  XLSX.utils.book_append_sheet(book, sheet, 'รายงานการเช็กชื่อ');
+  XLSX.writeFile(book, `${r.fileName}.xlsx`);
+}
 
-      <section class="summary-grid" id="att-summary"></section>
+async function exportWord(s) {
+  const r = report(s);
+  const { Document, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType } = docx;
+  const p = (text, bold = false, size = 22) => new Paragraph({ children: [new TextRun({ text: String(text ?? ''), bold, size, font: 'Leelawadee UI' })] });
+  const doc = new Document({ sections: [{ children: [
+    p(r.heading, true, 32), p(r.subtitle), p(r.summary), p(''),
+    new Table({ width: { size: 100, type: WidthType.PERCENTAGE }, rows: [r.columns, ...r.rows].map((row, i) =>
+      new TableRow({ tableHeader: i === 0, children: row.map((c) => new TableCell({ children: [p(c, i === 0)] })) })) }),
+  ] }] });
+  download(await Packer.toBlob(doc), `${r.fileName}.docx`);
+}
 
-      <section class="table-card">
-        <div class="table-head">
-          <div>
-            <h2>${esc(roster.classLevel)} ห้อง ${esc(roster.room)}</h2>
-            <p>ผู้กำกับอยู่ด้านบน รายชื่อเรียงตามเลขที่</p>
-          </div>
-          <div class="table-tools">
-            <div class="search-box">
-              ${icon('search', 16)}
-              <input id="att-search" data-input="search" placeholder="ค้นหาชื่อหรือเลขที่" value="${esc(state.search)}" />
-            </div>
-            <button class="btn-outline" data-action="all-present">ให้มาทั้งหมด</button>
-          </div>
-        </div>
-        <div class="table-scroll">
-          <table class="att-table">
-            <thead>
-              <tr>
-                <th>เลขที่</th>
-                <th>ชื่อ–นามสกุล</th>
-                <th class="w-att">การมา</th>
-                <th class="w-uni">เครื่องแต่งกาย</th>
-                <th class="w-act"></th>
-              </tr>
-            </thead>
-            <tbody id="att-rows"></tbody>
-          </table>
-        </div>
-        <div class="table-foot">
-          <div class="legend" id="att-legend"></div>
-          <button class="btn-primary" id="save-btn" data-action="save-attendance">${icon('save', 18)}บันทึกประจำสัปดาห์</button>
-        </div>
-      </section>
-    </div>`;
-  }
+function printReport(s) {
+  const r = report(s);
+  const popup = window.open('', '_blank');
+  if (!popup) return toast('error', 'เปิดหน้าพิมพ์ไม่ได้ กรุณาอนุญาตป๊อปอัปแล้วลองอีกครั้ง');
+  popup.opener = null;
+  popup.document.write(`<!doctype html><html lang="th"><meta charset="utf-8"><title>${esc(r.heading)}</title>
+    <style>@page{size:A4;margin:14mm}body{font:14px Tahoma,sans-serif}table{width:100%;border-collapse:collapse}
+    th,td{border:1px solid #a1afa5;padding:6px;text-align:left;vertical-align:top}th{background:#edf4ee}tr{break-inside:avoid}</style>
+    <h1>${esc(r.heading)}</h1><p>${esc(r.subtitle)}</p><p>${esc(r.summary)}</p>
+    <table><thead><tr>${r.columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+    <tbody>${r.rows.map((row) => `<tr>${row.map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></html>`);
+  popup.document.close();
+  popup.focus();
+  popup.print();
+}
 
-  function summaryCard(label, value, detail, ic, tone) {
-    return `<div class="sum-card ${tone}">
-      <div>
-        <p class="sum-label">${label}</p>
-        <p class="sum-value">${value}</p>
-        <p class="sum-detail">${detail}</p>
-      </div>
-      <div class="sum-icon">${icon(ic, 21)}</div>
-    </div>`;
-  }
+// ---------- เหตุการณ์ ----------
+function updateRows() {
+  // คงตำแหน่งเลื่อนตารางไว้ (สำคัญบนมือถือ)
+  const left = $('.table-wrap')?.scrollLeft || 0;
+  render();
+  if ($('.table-wrap')) $('.table-wrap').scrollLeft = left;
+}
 
-  function rowHtml(row, index, rows) {
-    const record = row.record;
-    if (!record) return '';
-    const uniformDone = allUniformComplete(record.uniform);
-    const isOpen = state.uniformEditor === row.key;
-    const absent = record.attendance === 'absent';
-    const showLeaderDivider = row.leader && index === 0;
-    const showMemberDivider = !row.leader && rows[index - 1] && rows[index - 1].leader;
-    const key = esc(row.key);
+const actions = {
+  'open-nav': () => document.body.classList.add('nav-open'),
+  'close-nav': () => document.body.classList.remove('nav-open'),
+  nav: (el) => { state.view = el.dataset.view; document.body.classList.remove('nav-open'); render(); },
+  reload: () => { data = loadData(); selectGroup(state.groupKey); render(); toast('success', 'โหลดข้อมูลใหม่แล้ว'); },
+  mode: (el) => { state.mode = el.dataset.value; selectGroup(''); render(); },
+  attend: (el) => {
+    const rec = state.records[el.dataset.i];
+    if (el.dataset.value === 'absent') rec.uniform = noUniform();
+    else if (rec.attendance === 'absent') rec.uniform = fullUniform();
+    rec.attendance = el.dataset.value;
+    updateRows();
+  },
+  'open-row': (el) => { const i = Number(el.dataset.i); state.openRow = state.openRow === i ? null : i; updateRows(); },
+  uniform: (el) => { const u = state.records[el.dataset.i].uniform; u[el.dataset.key] = !u[el.dataset.key]; updateRows(); },
+  'uniform-all': (el) => { state.records[el.dataset.i].uniform = fullUniform(); updateRows(); },
+  'all-present': () => { state.records.forEach((r) => { r.attendance = 'present'; r.uniform = fullUniform(); }); updateRows(); },
+  'save-session': saveSession,
+  'edit-current': () => {
+    if (state.mode === 'room' && state.group) openRoster(state.group.rosterId);
+    else { state.view = 'import'; render(); }
+  },
+  manual: () => { Object.assign(state, { view: 'import', draft: newDraft(), pending: [], editingId: null, removed: null }); render(); },
+  'cancel-draft': () => { Object.assign(state, { draft: null, pending: [], editingId: null, removed: null }); render(); },
+  'add-person': (el) => {
+    const list = state.draft[el.dataset.kind];
+    const base = { prefix: '', firstName: '', lastName: '', memberType: 'scout' };
+    if (el.dataset.kind === 'leaders') base.role = 'ผู้กำกับลูกเสือ';
+    else { let no = 1; while (list.some((p) => p.studentNo === no)) no++; base.studentNo = no; }
+    list.push(base);
+    render();
+  },
+  'remove-person': (el) => {
+    const { kind, i } = el.dataset;
+    const [person] = state.draft[kind].splice(Number(i), 1);
+    state.removed = { kind, index: Number(i), person };
+    render();
+  },
+  undo: () => { const { kind, index, person } = state.removed; state.draft[kind].splice(index, 0, person); state.removed = null; render(); },
+  'save-roster': saveRoster,
+  'delete-roster': () => {
+    if (!confirm('ลบชุดรายชื่อนี้ถาวรหรือไม่? ประวัติการเช็กชื่อจะยังอยู่')) return;
+    if (!persist({ ...data, rosters: data.rosters.filter((r) => r.id !== state.editingId) })) return;
+    selectGroup('');
+    actions['cancel-draft']();
+  },
+  pick: () => $('#file').click(),
+  template: downloadTemplate,
+  detail: (el) => { Object.assign(state, { detailId: el.dataset.id, edit: null, confirmDelete: false }); renderDetail(); $('#history-dialog').showModal(); },
+  'close-detail': () => $('#history-dialog').close(),
+  'start-edit': () => { state.edit = structuredClone(currentSession()); renderDetail(); },
+  'cancel-edit': () => { state.edit = null; renderDetail(); },
+  'edit-attend': (el) => {
+    const rec = state.edit.records[el.dataset.i];
+    if (rec.attendance !== el.dataset.value) rec.uniform = el.dataset.value === 'present' ? fullUniform() : noUniform();
+    rec.attendance = el.dataset.value;
+    renderDetail();
+  },
+  'save-edit': () => {
+    if (!state.edit.date || !state.edit.activity.trim()) return toast('error', 'กรุณาระบุวันที่และชื่อกิจกรรม');
+    if (!persist({ ...data, sessions: data.sessions.map((s) => (s.id === state.detailId ? state.edit : s)) })) return;
+    state.edit = null;
+    render(); renderDetail();
+    toast('success', 'บันทึกการแก้ไขแล้ว');
+  },
+  'ask-delete': () => { state.confirmDelete = true; renderDetail(); },
+  keep: () => { state.confirmDelete = false; renderDetail(); },
+  'confirm-delete': () => {
+    if (!persist({ ...data, sessions: data.sessions.filter((s) => s.id !== state.detailId) })) return;
+    $('#history-dialog').close();
+    render();
+    toast('success', 'ลบประวัติการเช็กชื่อแล้ว');
+  },
+  excel: () => exportExcel(currentSession()),
+  word: () => exportWord(currentSession()).catch(() => toast('error', 'สร้างไฟล์ Word ไม่สำเร็จ')),
+  print: () => printReport(currentSession()),
+  backup: () => download(new Blob([JSON.stringify(data)], { type: 'application/json' }), `scoutcheck-backup-${todayISO()}.json`),
+  restore: () => $('#restore-file').click(),
+};
 
-    let html = '';
-    if (showLeaderDivider || showMemberDivider) {
-      html += `<tr><td colspan="5" class="divider-cell"><span>
-        ${row.leader ? icon('user-round', 14) : icon('users', 14)}
-        ${row.leader ? 'ผู้กำกับลูกเสือ' : 'ลูกเสือและเนตรนารี'}
-      </span></td></tr>`;
-    }
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-action]');
+  if (el && !el.disabled) actions[el.dataset.action](el);
+});
 
-    const subLabel = row.leader
-      ? esc(row.person.role || '')
-      : row.person.memberType === 'guide' ? 'เนตรนารี' : 'ลูกเสือ';
+// พิมพ์ข้อความ: อัปเดตข้อมูลโดยไม่วาดช่องที่กำลังพิมพ์ใหม่
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  const { input, i, key, kind } = el.dataset;
+  if (input === 'date') state.date = el.value;
+  if (input === 'activity') state.activity = el.value;
+  if (input === 'search') { state.search = el.value; $('#rows').innerHTML = rowsHTML(); icons(); }
+  if (input === 'note') state.records[i].note = el.value;
+  if (input === 'meta') state.draft[key] = el.value;
+  if (input === 'person') state.draft[kind][i][key] = key === 'studentNo' ? Number(el.value) : el.value;
+  if (input === 'history') { state.historyQuery = el.value; $('#history-list').innerHTML = historyListHTML(); }
+  if (input === 'edit-date') state.edit.date = el.value;
+  if (input === 'edit-activity') state.edit.activity = el.value;
+  if (input === 'edit-note') state.edit.records[i].note = el.value;
+});
 
-    html += `<tr class="data-row ${isOpen ? 'open' : ''}">
-      <td>${row.leader ? '<span class="leader-tag">ผู้กำกับ</span>' : `<span class="row-no">${esc(row.number)}</span>`}</td>
-      <td>
-        <div class="person-name">${esc(personName(row.person))}</div>
-        <div class="person-sub">${subLabel}</div>
-      </td>
-      <td>
-        <div class="seg">
-          <button class="${!absent ? 'on-present' : ''}" data-action="set-present" data-key="${key}">${icon('check', 14)} มา</button>
-          <button class="${absent ? 'on-absent' : ''}" data-action="set-absent" data-key="${key}">${icon('x', 14)} ไม่มา</button>
-        </div>
-      </td>
-      <td>
-        <button class="uni-btn ${uniformDone ? 'ok' : 'warn'}" data-action="toggle-uniform" data-key="${key}" ${absent ? 'disabled' : ''}>
-          <span>${icon('shirt', 15)}${uniformDone ? 'ครบเรียบร้อย' : 'มีรายการต้องแก้ไข'}</span>
-          ${icon('chevron-down', 14, isOpen ? 'rot-180' : '')}
-        </button>
-      </td>
-      <td>
-        <button class="chev-btn" data-action="toggle-uniform" data-key="${key}" aria-label="ตรวจเครื่องแต่งกาย">
-          ${icon('chevron-right', 18, isOpen ? 'rot-90' : '')}
-        </button>
-      </td>
-    </tr>`;
-
-    if (isOpen && !absent) {
-      html += `<tr class="uni-panel-row"><td></td><td colspan="4">
-        <div class="uni-panel">
-          <div class="uni-panel-head">
-            <p>ตรวจเครื่องแต่งกายรายชิ้น</p>
-            <button data-action="uniform-all" data-key="${key}">เลือกครบทั้งหมด</button>
-          </div>
-          <div class="uni-grid">
-            ${UNIFORM_ITEMS.map((item) => {
-              const on = record.uniform[item.key];
-              return `<button class="uni-item ${on ? 'on' : 'off'}" data-action="uniform-item" data-key="${key}" data-item="${item.key}">
-                <span class="uni-check">${on ? icon('check', 13) : icon('x', 13)}</span>${item.label}
-              </button>`;
-            }).join('')}
-          </div>
-          <input class="note-input" data-note="${key}" maxlength="300" value="${esc(record.note)}" placeholder="หมายเหตุเพิ่มเติม (ถ้ามี)" />
-        </div>
-      </td></tr>`;
-    }
-    return html;
-  }
-
-  function renderAttendanceDynamic() {
-    const s = summarize();
-    const summary = $('#att-summary');
-    if (!summary) return;
-    const pct = s.total ? Math.round((s.present / s.total) * 100) : 0;
-
-    summary.innerHTML =
-      summaryCard('รายชื่อทั้งหมด', s.total, 'รวมผู้กำกับ', 'users', 'neutral') +
-      summaryCard('มา', s.present, `${pct}% ของทั้งหมด`, 'circle-check', 'green') +
-      summaryCard('ไม่มา', s.absent, 'ทำเครื่องหมายแล้ว', 'circle-x', 'red') +
-      summaryCard('แต่งกายครบ', s.fullUniform, s.uniformIssues ? `ต้องแก้ไข ${s.uniformIssues} คน` : 'เรียบร้อยทุกคน', 'shirt', 'gold');
-
-    const rows = attendanceRows();
-    $('#att-rows').innerHTML = rows.length
-      ? rows.map((row, i) => rowHtml(row, i, rows)).join('')
-      : '<tr class="no-result"><td colspan="5">ไม่พบรายชื่อที่ค้นหา</td></tr>';
-
-    $('#att-legend').innerHTML =
-      `<span class="legend-item"><span class="dot green"></span> มา ${s.present}</span>` +
-      `<span class="legend-item"><span class="dot red"></span> ไม่มา ${s.absent}</span>`;
-
-    updateSaveState();
-    refreshIcons();
-  }
-
-  function updateSaveState() {
-    const btn = $('#save-btn');
-    if (btn) btn.disabled = !state.activityName.trim();
-  }
-
-  function saveAttendance() {
-    const roster = selectedRoster();
-    if (!roster) return;
-    const activityName = clean(state.activityName, 120);
-    if (!activityName) return showToast('error', 'กรุณาระบุชื่อกิจกรรม');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(state.sessionDate)) return showToast('error', 'วันที่ไม่ถูกต้อง');
-
-    const records = state.records.map((rec) => {
-      const isLeader = rec.personType === 'leader';
-      const person = isLeader ? roster.leaders[rec.sourceIndex] : roster.members[rec.sourceIndex];
-      return {
-        personType: rec.personType,
-        sourceIndex: rec.sourceIndex,
-        number: isLeader ? undefined : (person.studentNo != null ? person.studentNo : rec.sourceIndex + 1),
-        displayName: personName(person),
-        attendance: rec.attendance,
-        uniform: Object.assign({}, rec.uniform),
-        note: clean(rec.note, 300),
-      };
-    });
-
-    const present = records.filter((r) => r.attendance === 'present');
-    const fullUniformCount = present.filter((r) => allUniformComplete(r.uniform)).length;
-
-    const session = {
-      id: uid(),
-      sessionDate: state.sessionDate,
-      activityName,
-      rosterId: roster.id,
-      rosterTitle: roster.title,
-      classLevel: roster.classLevel,
-      room: roster.room,
-      createdAt: new Date().toISOString(),
-      records,
-      summary: {
-        presentCount: present.length,
-        absentCount: records.length - present.length,
-        fullUniformCount,
-        issueCount: present.length - fullUniformCount,
-      },
-    };
-
-    const snapshot = JSON.stringify(state.data);
-    state.data.sessions.push(session);
-    state.data.sessions.sort(
-      (a, b) => b.sessionDate.localeCompare(a.sessionDate) || b.createdAt.localeCompare(a.createdAt)
-    );
-
-    if (!persist()) {
-      state.data = JSON.parse(snapshot);
-      return showToast('error', 'บันทึกข้อมูลไม่สำเร็จ (เบราว์เซอร์ไม่อนุญาตให้เก็บข้อมูลหรือพื้นที่เต็ม)');
-    }
-
-    showToast('success', 'บันทึกข้อมูลประจำสัปดาห์เรียบร้อยแล้ว');
-    resetForRoster();
-    renderAll();
-  }
-
-  /* ============================================================
-   * Import view
-   * ============================================================ */
-  function importViewHtml() {
-    return `<div class="import-wrap stack">
-      <section class="panel">
-        <div class="panel-head">
-          <div class="panel-head-row">
-            <div>
-              <h2>นำเข้ารายชื่อจาก Microsoft Excel</h2>
-              <p>ระบบจะแยกผู้กำกับและเรียงรายชื่อตามเลขที่ให้อัตโนมัติ</p>
-            </div>
-            <button class="btn-template" data-action="download-template">${icon('download', 16)}ดาวน์โหลดไฟล์ตัวอย่าง</button>
-          </div>
-        </div>
-        <div class="panel-body">
-          <button class="dropzone" id="dropzone" data-action="pick-file">
-            <div>
-              <div class="drop-icon">${icon('upload', 27)}</div>
-              <p class="t1">ลากไฟล์มาวาง หรือคลิกเพื่อเลือกไฟล์</p>
-              <p class="t2">รองรับ .xlsx, .xls และ .csv ขนาดรายชื่อสูงสุด 500 คน</p>
-            </div>
-          </button>
-          <div class="tips">
-            ${[
-              ['1', 'คอลัมน์ที่จำเป็น', 'เลขที่, ชื่อ, นามสกุล'],
-              ['2', 'ข้อมูลชั้นเรียน', 'ระดับชั้น, ห้อง, ปีการศึกษา'],
-              ['3', 'แยกผู้กำกับ', 'ใส่ประเภท “ผู้กำกับ” หรือแยกชีต'],
-            ].map(([n, t, d]) => `<div class="tip"><span class="tip-no">${n}</span><div><p class="tt">${t}</p><p class="td">${d}</p></div></div>`).join('')}
-          </div>
-        </div>
-      </section>
-      <div id="import-preview"></div>
-    </div>`;
-  }
-
-  function importSubmitDisabled() {
-    const d = state.importData;
-    return !d || !d.classLevel.trim() || !d.room.trim() || d.members.length === 0;
-  }
-
-  function renderImportPreview() {
-    const box = $('#import-preview');
-    if (!box) return;
-    const d = state.importData;
-    if (!d) { box.innerHTML = ''; return; }
-
-    const leaderRows = d.leaders.slice(0, 3).map((p) => `
-      <div class="mini-row"><span class="lead">ผู้กำกับ</span><span class="nm">${esc(personName(p))}</span><span class="ty">${esc(p.role)}</span></div>`).join('');
-    const memberRows = d.members.slice(0, 6).map((p) => `
-      <div class="mini-row"><span class="no">${esc(p.studentNo)}</span><span class="nm">${esc(personName(p))}</span><span class="ty">${p.memberType === 'guide' ? 'เนตรนารี' : 'ลูกเสือ'}</span></div>`).join('');
-
-    box.innerHTML = `<section class="panel">
-      <div class="preview-head">
-        <div class="preview-file">
-          <div class="file-icon">${icon('file-spreadsheet', 20)}</div>
-          <div>
-            <p class="fn">${esc(d.sourceFileName)}</p>
-            <p class="fs">พบ ${d.members.length} รายชื่อ · ผู้กำกับ ${d.leaders.length} คน</p>
-          </div>
-        </div>
-        <button class="close-btn" data-action="clear-import" aria-label="ล้างไฟล์">${icon('x', 18)}</button>
-      </div>
-      <div class="panel-body preview-body">
-        <div class="fields">
-          <label class="wide"><span>ชื่อชุดรายชื่อ</span><input class="input" data-import-field="title" value="${esc(d.title)}" /></label>
-          <label><span>ระดับชั้น</span><input class="input" data-import-field="classLevel" value="${esc(d.classLevel)}" /></label>
-          <label><span>ห้อง</span><input class="input" data-import-field="room" value="${esc(d.room)}" /></label>
-          <label><span>ปีการศึกษา</span><input class="input" data-import-field="academicYear" value="${esc(d.academicYear)}" /></label>
-        </div>
-        <div class="mini-table">
-          <div class="mini-row head"><span>เลขที่</span><span>ชื่อ–นามสกุล</span><span>ประเภท</span></div>
-          ${leaderRows}${memberRows}
-          ${d.members.length > 6 ? `<div class="mini-more">และอีก ${d.members.length - 6} รายชื่อ</div>` : ''}
-        </div>
-        <div class="preview-foot">
-          <p>ตรวจสอบข้อมูลให้เรียบร้อยก่อนบันทึกชุดรายชื่อ</p>
-          <button class="btn-primary" id="import-submit" data-action="submit-import" ${importSubmitDisabled() ? 'disabled' : ''}>
-            ${icon('plus', 18)}บันทึกและเริ่มเช็กชื่อ
-          </button>
-        </div>
-      </div>
-    </section>`;
-    refreshIcons();
-  }
-
-  async function handleFile(file) {
-    if (!file) return;
-    if (!/\.(xlsx|xls|csv)$/i.test(file.name)) {
-      return showToast('error', 'รองรับไฟล์ .xlsx, .xls และ .csv เท่านั้น');
-    }
-    if (typeof XLSX === 'undefined') {
-      return showToast('error', 'โหลดตัวอ่านไฟล์ Excel ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่');
-    }
+document.addEventListener('change', async (e) => {
+  const el = e.target;
+  const { change, i, key, kind } = el.dataset;
+  if (change === 'group') { selectGroup(el.value); render(); }
+  if (change === 'edit-roster') openRoster(el.value);
+  if (change === 'member-type') state.draft[kind][i].memberType = el.value;
+  if (change === 'edit-uniform') state.edit.records[i].uniform[key] = el.checked;
+  if (change === 'file') { const file = el.files[0]; el.value = ''; handleFile(file); }
+  if (el.id === 'restore-file' && el.files[0]) {
     try {
-      const parsed = parseWorkbook(file, await file.arrayBuffer());
-      state.importData = Object.assign({}, parsed, {
-        title:
-          parsed.classLevel && parsed.room
-            ? `${parsed.classLevel}/${parsed.room} ปีการศึกษา ${parsed.academicYear || '-'}`
-            : file.name.replace(/\.[^.]+$/, ''),
-      });
-      renderImportPreview();
-    } catch (e) {
-      showToast('error', 'อ่านไฟล์ไม่สำเร็จ กรุณาตรวจสอบรูปแบบคอลัมน์');
-    }
-  }
-
-  function downloadTemplate() {
-    const rows = [
-      ['เลขที่', 'คำนำหน้า', 'ชื่อ', 'นามสกุล', 'ระดับชั้น', 'ห้อง', 'ปีการศึกษา', 'ประเภท', 'ตำแหน่ง'],
-      ['', 'นาย', 'สมชาย', 'ใจดี', 'ม.1', '1', '2569', 'ผู้กำกับ', 'ผู้กำกับลูกเสือ'],
-      ['1', 'เด็กชาย', 'ธนกฤต', 'สุขใจ', 'ม.1', '1', '2569', 'ลูกเสือ', ''],
-      ['2', 'เด็กหญิง', 'ณิชา', 'แสนดี', 'ม.1', '1', '2569', 'เนตรนารี', ''],
-    ];
-    const csv = '\uFEFF' + rows.map((r) => r.map((c) => `"${c}"`).join(',')).join('\n');
-    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'scoutcheck-template.csv';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
-  function submitImport() {
-    const d = state.importData;
-    if (!d) return;
-    const classLevel = clean(d.classLevel, 40);
-    const room = clean(d.room, 20);
-    if (!classLevel) return showToast('error', 'กรุณาระบุระดับชั้น');
-    if (!room) return showToast('error', 'กรุณาระบุห้อง');
-
-    const leaders = d.leaders.slice(0, 30).map((p) => ({
-      prefix: clean(p.prefix, 30),
-      firstName: clean(p.firstName, 80),
-      lastName: clean(p.lastName, 80),
-      role: clean(p.role, 80) || 'ผู้กำกับลูกเสือ',
-    })).filter((p) => p.firstName);
-
-    const members = d.members.slice(0, 500).map((p, i) => ({
-      studentNo: Number.isInteger(Number(p.studentNo)) && Number(p.studentNo) > 0 ? Number(p.studentNo) : i + 1,
-      prefix: clean(p.prefix, 30),
-      firstName: clean(p.firstName, 80),
-      lastName: clean(p.lastName, 80),
-      memberType: p.memberType === 'guide' ? 'guide' : 'scout',
-    })).filter((p) => p.firstName);
-
-    if (members.length === 0) return showToast('error', 'ไม่พบรายชื่อนักเรียนในไฟล์');
-
-    const roster = {
-      id: uid(),
-      title: clean(d.title, 120) || `${classLevel}/${room}`,
-      classLevel,
-      room,
-      academicYear: clean(d.academicYear, 10),
-      sourceFileName: clean(d.sourceFileName, 180),
-      createdAt: new Date().toISOString(),
-      leaders,
-      members,
-    };
-
-    const snapshot = JSON.stringify(state.data);
-    state.data.rosters.unshift(roster);
-    if (!persist()) {
-      state.data = JSON.parse(snapshot);
-      return showToast('error', 'นำเข้ารายชื่อไม่สำเร็จ (เบราว์เซอร์ไม่อนุญาตให้เก็บข้อมูลหรือพื้นที่เต็ม)');
-    }
-
-    showToast('success', `นำเข้าสำเร็จ ${members.length} รายชื่อ`);
-    state.importData = null;
-    state.view = 'attendance';
-    selectRoster(roster.id);
-    renderAll();
-  }
-
-  /* ============================================================
-   * History view
-   * ============================================================ */
-  function miniStat(label, value, color) {
-    return `<div class="mini-stat"><div class="v ${color}">${value}</div><div class="l">${label}</div></div>`;
-  }
-
-  function historyViewHtml() {
-    const sessions = state.data.sessions;
-    if (sessions.length === 0) {
-      return `<div class="empty-wrap"><div class="history-empty">
-        <div class="empty-icon">${icon('archive', 34)}</div>
-        <h2>ยังไม่มีประวัติการเช็กชื่อ</h2>
-        <p>เมื่อบันทึกการเช็กชื่อประจำสัปดาห์ ข้อมูลสรุปและผลรายบุคคลจะปรากฏที่นี่</p>
-        <button class="btn-primary lg" data-action="start-attendance">${icon('clipboard-check', 18)}เริ่มเช็กชื่อ</button>
-      </div></div>`;
-    }
-    return `<div class="stack" style="--gap:20px">
-      <div class="history-top">
-        <div>
-          <p class="sub">บันทึกทั้งหมด ${sessions.length} ครั้ง</p>
-          <h2>ข้อมูลย้อนหลังรายสัปดาห์</h2>
-        </div>
-        <div class="history-search">
-          ${icon('search', 17)}
-          <input id="history-query" data-input="history-query" placeholder="ค้นหาชั้น ห้อง หรือกิจกรรม" value="${esc(state.historyQuery)}" />
-        </div>
-      </div>
-      <div id="history-list"></div>
-    </div>`;
-  }
-
-  function renderHistoryList() {
-    const box = $('#history-list');
-    if (!box) return;
-    const q = state.historyQuery.toLowerCase();
-    const filtered = state.data.sessions.filter((s) =>
-      `${s.rosterTitle} ${s.classLevel} ${s.room} ${s.activityName}`.toLowerCase().includes(q)
-    );
-
-    if (filtered.length === 0) {
-      box.innerHTML = '<div class="no-match">ไม่พบประวัติที่ตรงกับคำค้นหา</div>';
-      return;
-    }
-
-    box.innerHTML = `<div class="history-grid">${filtered.map((s) => `
-      <button class="history-card" data-action="open-history" data-id="${esc(s.id)}">
-        <div class="history-card-inner">
-          <div class="cal-icon">${icon('calendar-days', 24)}</div>
-          <div class="history-info">
-            <div class="history-info-top">
-              <div style="min-width:0">
-                <p class="d">${formatThaiDate(s.sessionDate)}</p>
-                <h3>${esc(s.classLevel)} ห้อง ${esc(s.room)}</h3>
-                <p class="a">${esc(s.activityName)}</p>
-              </div>
-              <span class="go">${icon('chevron-right', 19)}</span>
-            </div>
-            <div class="mini-stats">
-              ${miniStat('มา', s.summary.presentCount, 'c-green')}
-              ${miniStat('ไม่มา', s.summary.absentCount, 'c-red')}
-              ${miniStat('แต่งกายครบ', s.summary.fullUniformCount, 'c-gold')}
-              ${miniStat('ต้องแก้ไข', s.summary.issueCount, 'c-amber')}
-            </div>
-          </div>
-        </div>
-      </button>`).join('')}</div>`;
-    refreshIcons();
-  }
-
-  function historyRecordHtml(record) {
-    const uniformDone = allUniformComplete(record.uniform);
-    const present = record.attendance === 'present';
-    const issues = UNIFORM_ITEMS.filter((item) => !record.uniform[item.key]);
-    return `<div class="rec">
-      <div class="rec-top">
-        <div class="rec-badge ${record.personType === 'leader' ? 'leader' : ''}">
-          ${record.personType === 'leader' ? icon('user-round', 17) : esc(record.number)}
-        </div>
-        <div class="rec-main">
-          <p class="n">${esc(record.displayName)}</p>
-          <p class="s">${record.personType === 'leader' ? 'ผู้กำกับลูกเสือ' : 'เลขที่ ' + esc(record.number)}</p>
-        </div>
-        <span class="chip ${present ? 'present' : 'absent'}">${present ? 'มา' : 'ไม่มา'}</span>
-        ${present ? `<span class="chip ${uniformDone ? 'uni-ok' : 'uni-warn'}">${uniformDone ? 'แต่งกายครบ' : 'มีรายการแก้ไข'}</span>` : ''}
-      </div>
-      ${present && !uniformDone ? `<div class="rec-issues">
-        ${issues.map((item) => `<span class="issue-tag">${item.shortLabel}</span>`).join('')}
-        ${record.note ? `<span class="issue-note">หมายเหตุ: ${esc(record.note)}</span>` : ''}
-      </div>` : ''}
-    </div>`;
-  }
-
-  function renderHistoryDetail() {
-    const root = $('#history-detail-root');
-    const s = state.historyDetail;
-    if (!s) { root.innerHTML = ''; return; }
-    root.innerHTML = `<div class="drawer-wrap">
-      <button class="drawer-backdrop" data-action="close-history" aria-label="ปิดรายละเอียด"></button>
-      <aside class="drawer">
-        <div class="drawer-head">
-          <div>
-            <p class="d">${formatThaiDate(s.sessionDate)}</p>
-            <h2>${esc(s.classLevel)} ห้อง ${esc(s.room)}</h2>
-            <p class="a">${esc(s.activityName)}</p>
-          </div>
-          <button class="drawer-close" data-action="close-history" aria-label="ปิด">${icon('x', 19)}</button>
-        </div>
-        <div class="drawer-stats">
-          ${miniStat('มา', s.summary.presentCount, 'c-green')}
-          ${miniStat('ไม่มา', s.summary.absentCount, 'c-red')}
-          ${miniStat('แต่งกายครบ', s.summary.fullUniformCount, 'c-gold')}
-          ${miniStat('ต้องแก้ไข', s.summary.issueCount, 'c-amber')}
-        </div>
-        <div class="drawer-body">${s.records.map(historyRecordHtml).join('')}</div>
-      </aside>
-    </div>`;
-    refreshIcons();
-  }
-
-  /* ============================================================
-   * Navigation
-   * ============================================================ */
-  function navigate(view) {
-    state.view = view;
-    $('#mobile-nav').classList.add('hidden');
-    renderShell();
-    renderMain();
-    if (view === 'history') renderHistoryList();
-    refreshIcons();
-    window.scrollTo({ top: 0 });
-  }
-
-  /* ============================================================
-   * Events
-   * ============================================================ */
-  function updateRecord(key, updater) {
-    const record = state.recMap.get(key);
-    if (record) updater(record);
-    renderAttendanceDynamic();
-  }
-
-  document.addEventListener('click', (event) => {
-    const el = event.target.closest('[data-action]');
-    if (!el) return;
-    const action = el.dataset.action;
-    const key = el.dataset.key;
-
-    switch (action) {
-      case 'nav': navigate(el.dataset.view); break;
-      case 'go-import': navigate('import'); break;
-      case 'start-attendance': navigate('attendance'); break;
-      case 'open-mobile-nav': $('#mobile-nav').classList.remove('hidden'); break;
-      case 'close-mobile-nav': $('#mobile-nav').classList.add('hidden'); break;
-      case 'toast-close': clearTimeout(toastTimer); $('#toast-root').innerHTML = ''; break;
-
-      case 'reload': {
-        const svg = el.querySelector('svg');
-        if (svg) { svg.classList.add('spin'); setTimeout(() => svg.classList.remove('spin'), 700); }
-        state.data = loadData();
-        selectRoster(state.selectedRosterId);
-        renderAll();
-        break;
+      const next = JSON.parse(await el.files[0].text());
+      if (!Array.isArray(next.rosters) || !Array.isArray(next.sessions)) throw new Error('format');
+      if (confirm('ข้อมูลปัจจุบันจะถูกแทนที่ด้วยไฟล์สำรอง ดำเนินการต่อหรือไม่?')) {
+        storageBroken = false;
+        if (persist(next)) { state.draft = null; state.editingId = null; selectGroup(''); render(); toast('success', 'กู้คืนข้อมูลแล้ว'); }
       }
-
-      case 'all-present':
-        state.records.forEach((r) => { r.attendance = 'present'; r.uniform = completeUniform(); });
-        renderAttendanceDynamic();
-        break;
-
-      case 'set-present':
-        updateRecord(key, (r) => {
-          if (r.attendance === 'absent') r.uniform = completeUniform();
-          r.attendance = 'present';
-        });
-        break;
-
-      case 'set-absent':
-        if (state.uniformEditor === key) state.uniformEditor = null;
-        updateRecord(key, (r) => { r.attendance = 'absent'; r.uniform = emptyUniform(); });
-        break;
-
-      case 'toggle-uniform':
-        state.uniformEditor = state.uniformEditor === key ? null : key;
-        renderAttendanceDynamic();
-        break;
-
-      case 'uniform-all':
-        updateRecord(key, (r) => { r.uniform = completeUniform(); });
-        break;
-
-      case 'uniform-item':
-        updateRecord(key, (r) => { r.uniform[el.dataset.item] = !r.uniform[el.dataset.item]; });
-        break;
-
-      case 'save-attendance': saveAttendance(); break;
-
-      case 'pick-file': $('#file-input').click(); break;
-      case 'download-template': downloadTemplate(); break;
-      case 'clear-import': state.importData = null; renderImportPreview(); break;
-      case 'submit-import': submitImport(); break;
-
-      case 'open-history':
-        state.historyDetail = state.data.sessions.find((s) => s.id === el.dataset.id) || null;
-        renderHistoryDetail();
-        break;
-      case 'close-history':
-        state.historyDetail = null;
-        renderHistoryDetail();
-        break;
-    }
-  });
-
-  document.addEventListener('input', (event) => {
-    const t = event.target;
-
-    if (t.dataset.note) {
-      const record = state.recMap.get(t.dataset.note);
-      if (record) record.note = t.value;
-      return;
-    }
-
-    if (t.dataset.importField && state.importData) {
-      state.importData[t.dataset.importField] = t.value;
-      const btn = $('#import-submit');
-      if (btn) btn.disabled = importSubmitDisabled();
-      return;
-    }
-
-    switch (t.dataset.input) {
-      case 'date': state.sessionDate = t.value; break;
-      case 'activity': state.activityName = t.value; updateSaveState(); break;
-      case 'search': state.search = t.value; renderAttendanceDynamic(); break;
-      case 'history-query': state.historyQuery = t.value; renderHistoryList(); break;
-    }
-  });
-
-  document.addEventListener('change', (event) => {
-    const t = event.target;
-    if (t.dataset.input === 'roster') {
-      selectRoster(t.value);
-      renderMain();
-    }
-  });
-
-  $('#file-input').addEventListener('change', (event) => {
-    handleFile(event.target.files && event.target.files[0]);
-    event.target.value = '';
-  });
-
-  /* Drag & drop for the import drop zone */
-  document.addEventListener('dragenter', (e) => {
-    const zone = e.target.closest && e.target.closest('#dropzone');
-    if (zone) { e.preventDefault(); zone.classList.add('dragging'); }
-  });
-  document.addEventListener('dragover', (e) => {
-    if (e.target.closest && e.target.closest('#dropzone')) e.preventDefault();
-  });
-  document.addEventListener('dragleave', (e) => {
-    const zone = e.target.closest && e.target.closest('#dropzone');
-    if (zone && !zone.contains(e.relatedTarget)) zone.classList.remove('dragging');
-  });
-  document.addEventListener('drop', (e) => {
-    const zone = e.target.closest && e.target.closest('#dropzone');
-    if (!zone) return;
-    e.preventDefault();
-    zone.classList.remove('dragging');
-    handleFile(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]);
-  });
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
-    $('#mobile-nav').classList.add('hidden');
-    if (state.historyDetail) { state.historyDetail = null; renderHistoryDetail(); }
-  });
-
-  /* ============================================================
-   * Init
-   * ============================================================ */
-  function init() {
-    state.sessionDate = todayISO();
-    state.data = loadData();
-    selectRoster('');
-    renderAll();
+    } catch { toast('error', 'ไฟล์สำรองไม่ถูกต้อง'); }
+    el.value = '';
   }
+});
 
-  init();
-})();
+['dragover', 'drop', 'dragleave'].forEach((type) => document.addEventListener(type, (e) => {
+  const zone = e.target.closest?.('.drop');
+  if (type !== 'dragleave') e.preventDefault();
+  if (!zone) return;
+  zone.classList.toggle('drag', type === 'dragover');
+  if (type === 'drop') handleFile(e.dataTransfer.files[0]);
+}));
+
+selectGroup('');
+render();
+if (storageBroken) toast('error', 'อ่านข้อมูลเดิมไม่ได้ กรุณากู้คืนจากไฟล์สำรอง');
